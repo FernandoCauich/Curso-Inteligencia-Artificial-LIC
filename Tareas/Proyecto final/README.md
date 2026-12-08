@@ -1,3 +1,7 @@
+# link del video funcional del programa
+
+https://alumnosuady-my.sharepoint.com/:v:/r/personal/a24216441_alumnos_uady_mx/_layouts/15/stream.aspx?id=%2Fpersonal%2Fa24216441%5Falumnos%5Fuady%5Fmx%2FDocuments%2FVideo%20Proyecto%20Final%2FVideo%20funcionamiento%2Emp4&share=cQq5KqBKmLGeTK3t1nbskRgPEgUDt3dW92LK%5FyKkcQfFyURh9Q
+
 # Sistema RAG — Carnicería y Distribuidora del Sureste
 
 Sistema de **Generación Aumentada por Recuperación (RAG)** desarrollado con **FastAPI**, **Streamlit** y **Google Gemini** para consultar de forma precisa, verificable y fundamentada el catálogo de productos, listas de precios (menudeo, medio mayoreo y mayoreo), políticas de entrega, guías de conservación y preguntas frecuentes de **Carnicería y Distribuidora del Sureste**.
