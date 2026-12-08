@@ -1,21 +1,41 @@
+import json
+import math
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-import chromadb
 
-CHROMA_DIR = Path("./chroma")
+STORE_FILE = Path(os.getenv("VECTOR_STORE_FILE", "./data_store.json"))
 COLLECTION_NAME = "carniceria_sureste_docs"
-
 _LAST_INDEXED_AT: str | None = None
 
 
-def get_collection() -> chromadb.Collection:
-    """Obtiene o crea la colección persistente en disco dentro de ./chroma."""
-    CHROMA_DIR.mkdir(parents=True, exist_ok=True)
-    client = chromadb.PersistentClient(path=str(CHROMA_DIR))
-    return client.get_or_create_collection(
-        name=COLLECTION_NAME,
-        metadata={"hnsw:space": "cosine"},
+def _cosine_similarity(vec_a: list[float], vec_b: list[float]) -> float:
+    dot = sum(a * b for a, b in zip(vec_a, vec_b))
+    norm_a = math.sqrt(sum(a * a for a in vec_a))
+    norm_b = math.sqrt(sum(b * b for b in vec_b))
+    if norm_a == 0.0 or norm_b == 0.0:
+        return 0.0
+    return dot / (norm_a * norm_b)
+
+
+def _load_records() -> dict[str, dict[str, Any]]:
+    if not STORE_FILE.exists():
+        return {}
+    try:
+        raw = json.loads(STORE_FILE.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            return raw
+    except Exception:
+        pass
+    return {}
+
+
+def _save_records(records: dict[str, dict[str, Any]]) -> None:
+    STORE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    STORE_FILE.write_text(
+        json.dumps(records, ensure_ascii=False),
+        encoding="utf-8",
     )
 
 
@@ -23,69 +43,63 @@ def upsert_chunks(
     chunks: list[dict[str, Any]],
     embeddings: list[list[float]],
 ) -> int:
-    """Inserta o actualiza chunks y sus embeddings en ChromaDB sin duplicar IDs."""
+    """Inserta o actualiza chunks y sus embeddings en almacenamiento local persistente."""
     global _LAST_INDEXED_AT
 
     if not chunks:
         return 0
 
     if len(chunks) != len(embeddings):
-        raise ValueError(
-            "La cantidad de chunks y embeddings no coincide."
-        )
+        raise ValueError("La cantidad de chunks y embeddings no coincide.")
 
-    collection = get_collection()
-    ids = [str(chunk["id"]) for chunk in chunks]
-    documents = [str(chunk["text"]) for chunk in chunks]
-    metadatas = [dict(chunk["metadata"]) for chunk in chunks]
+    records = _load_records()
 
-    collection.upsert(
-        ids=ids,
-        embeddings=embeddings,
-        documents=documents,
-        metadatas=metadatas,
-    )
+    for chunk, vec in zip(chunks, embeddings):
+        chunk_id = str(chunk["id"])
+        records[chunk_id] = {
+            "id": chunk_id,
+            "text": str(chunk["text"]),
+            "metadata": dict(chunk.get("metadata") or {}),
+            "embedding": [float(x) for x in vec],
+        }
 
+    _save_records(records)
     _LAST_INDEXED_AT = datetime.now(timezone.utc).isoformat()
-    return len(ids)
+    return len(chunks)
 
 
 def query_similar_chunks(
     query_embedding: list[float],
     top_k: int = 4,
 ) -> list[dict[str, Any]]:
-    """Busca los top_k chunks más cercanos al vector de consulta."""
-    collection = get_collection()
-    total_items = collection.count()
-    if total_items == 0:
+    """Busca los top_k chunks más similares al vector de consulta usando similitud coseno."""
+    records = _load_records()
+    if not records:
         return []
 
-    n_results = min(max(1, top_k), total_items)
-    results = collection.query(
-        query_embeddings=[query_embedding],
-        n_results=n_results,
-        include=["documents", "metadatas", "distances"],
-    )
+    scored: list[tuple[float, dict[str, Any]]] = []
+    for item in records.values():
+        emb = item.get("embedding") or []
+        sim = _cosine_similarity(query_embedding, emb)
+        scored.append((sim, item))
 
-    ids = (results.get("ids") or [[]])[0]
-    docs = (results.get("documents") or [[]])[0]
-    metas = (results.get("metadatas") or [[]])[0]
-    dists = (results.get("distances") or [[]])[0]
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    top_items = scored[: max(1, top_k)]
 
     matches: list[dict[str, Any]] = []
-    for idx, doc_text in enumerate(docs):
-        meta = metas[idx] if idx < len(metas) and metas[idx] else {}
-        distance = float(dists[idx]) if idx < len(dists) and dists[idx] is not None else 0.0
-        # En espacio coseno de Chroma, distance suele estar en [0, 2]; similitud aproximada = 1 - distance
-        similarity = round(max(0.0, min(1.0, 1.0 - distance)), 4)
+    for idx, (sim, item) in enumerate(top_items):
+        meta = item.get("metadata") or {}
+        similarity = round(max(0.0, min(1.0, sim)), 4)
+        distance = round(max(0.0, 1.0 - similarity), 4)
         matches.append(
             {
-                "id": ids[idx] if idx < len(ids) else f"match_{idx}",
-                "text": doc_text,
+                "id": item.get("id", f"match_{idx}"),
+                "text": item.get("text", ""),
                 "source": meta.get("source", "desconocido"),
-                "chunk_index": meta.get("chunk_index", idx),
-                "distance": round(distance, 4),
+                "chunk_index": int(meta.get("chunk_index", idx)),
+                "distance": distance,
                 "similarity": similarity,
+                "score": similarity,
             }
         )
 
@@ -93,16 +107,15 @@ def query_similar_chunks(
 
 
 def get_store_stats() -> dict[str, Any]:
-    """Devuelve el estado actual de la colección en ChromaDB."""
-    collection = get_collection()
-    total_chunks = collection.count()
+    """Devuelve el estado actual de la colección indexada."""
+    records = _load_records()
+    total_chunks = len(records)
     sources: set[str] = set()
 
-    if total_chunks > 0:
-        peek = collection.get(include=["metadatas"])
-        for meta in peek.get("metadatas") or []:
-            if meta and meta.get("source"):
-                sources.add(str(meta["source"]))
+    for item in records.values():
+        meta = item.get("metadata") or {}
+        if meta.get("source"):
+            sources.add(str(meta["source"]))
 
     return {
         "collection_name": COLLECTION_NAME,
@@ -114,16 +127,8 @@ def get_store_stats() -> dict[str, Any]:
 
 
 def reset_collection() -> None:
-    """Limpia y recrea la colección (útil para reindexar desde cero)."""
+    """Limpia todos los chunks indexados."""
     global _LAST_INDEXED_AT
-    CHROMA_DIR.mkdir(parents=True, exist_ok=True)
-    client = chromadb.PersistentClient(path=str(CHROMA_DIR))
-    try:
-        client.delete_collection(name=COLLECTION_NAME)
-    except Exception:
-        pass
-    client.get_or_create_collection(
-        name=COLLECTION_NAME,
-        metadata={"hnsw:space": "cosine"},
-    )
+    if STORE_FILE.exists():
+        STORE_FILE.unlink()
     _LAST_INDEXED_AT = None

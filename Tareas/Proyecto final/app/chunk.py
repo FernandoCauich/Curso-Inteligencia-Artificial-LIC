@@ -3,86 +3,78 @@ from typing import Any
 from pypdf import PdfReader
 
 
-def extract_text_from_file(file_path: str | Path) -> str:
-    """Extrae texto plano desde archivos .md, .txt o .pdf."""
-    path = Path(file_path)
-    suffix = path.suffix.lower()
+def read_document_text(file_path: Path) -> str:
+    """Extrae texto plano de archivos .md, .txt o .pdf."""
+    suffix = file_path.suffix.lower()
 
     if suffix in {".md", ".txt"}:
-        return path.read_text(encoding="utf-8", errors="ignore").strip()
+        return file_path.read_text(encoding="utf-8", errors="ignore")
 
     if suffix == ".pdf":
-        reader = PdfReader(str(path))
-        pages = []
+        reader = PdfReader(str(file_path))
+        pages_text: list[str] = []
         for page in reader.pages:
-            page_text = page.extract_text() or ""
-            if page_text.strip():
-                pages.append(page_text.strip())
-        return "\n\n".join(pages).strip()
+            extracted = page.extract_text() or ""
+            if extracted.strip():
+                pages_text.append(extracted.strip())
+        return "\n\n".join(pages_text)
 
-    raise ValueError(f"Formato no soportado: {suffix}. Usa .md, .txt o .pdf")
+    raise ValueError(f"Formato no soportado: {suffix}")
 
 
-def chunk_text(
+def split_words_into_chunks(
     text: str,
-    source: str,
     chunk_size: int = 300,
     overlap: int = 50,
-) -> list[dict[str, Any]]:
-    """
-    Divide un texto en fragmentos por palabras con solapamiento (overlap).
-    Retorna una lista de diccionarios con id, text y metadata.
-    """
-    if overlap >= chunk_size:
-        raise ValueError("El overlap debe ser menor que chunk_size.")
+) -> list[str]:
+    """Divide el texto en fragmentos por palabras con solapamiento."""
+    if chunk_size <= 0:
+        raise ValueError("chunk_size debe ser mayor a 0.")
+    if overlap < 0 or overlap >= chunk_size:
+        raise ValueError("overlap debe ser >= 0 y menor que chunk_size.")
 
     words = text.split()
     if not words:
         return []
 
-    chunks: list[dict[str, Any]] = []
+    chunks: list[str] = []
     step = chunk_size - overlap
-    chunk_idx = 0
-
     for start in range(0, len(words), step):
-        end = start + chunk_size
-        slice_words = words[start:end]
-        if not slice_words:
+        segment = words[start : start + chunk_size]
+        if not segment:
             break
-
-        chunk_content = " ".join(slice_words).strip()
-        chunks.append(
-            {
-                "id": f"{source}::chunk_{chunk_idx}",
-                "text": chunk_content,
-                "metadata": {
-                    "source": source,
-                    "chunk_index": chunk_idx,
-                    "word_count": len(slice_words),
-                },
-            }
-        )
-        chunk_idx += 1
-
-        if end >= len(words):
+        chunks.append(" ".join(segment))
+        if start + chunk_size >= len(words):
             break
 
     return chunks
 
 
 def process_file(
-    file_path: str | Path,
-    source_name: str | None = None,
+    file_path: Path,
+    source_name: str,
     chunk_size: int = 300,
     overlap: int = 50,
 ) -> list[dict[str, Any]]:
-    """Lee un archivo y devuelve sus chunks listos para indexar."""
-    path = Path(file_path)
-    source = source_name or path.name
-    raw_text = extract_text_from_file(path)
-    return chunk_text(
+    """Lee un archivo y devuelve la lista de chunks con ID y metadatos."""
+    raw_text = read_document_text(file_path)
+    text_chunks = split_words_into_chunks(
         text=raw_text,
-        source=source,
         chunk_size=chunk_size,
         overlap=overlap,
     )
+
+    records: list[dict[str, Any]] = []
+    for idx, chunk_text in enumerate(text_chunks):
+        chunk_id = f"{source_name}::chunk_{idx}"
+        records.append(
+            {
+                "id": chunk_id,
+                "text": chunk_text,
+                "metadata": {
+                    "source": source_name,
+                    "chunk_index": idx,
+                },
+            }
+        )
+    return records

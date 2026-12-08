@@ -1,192 +1,140 @@
-import os
-from typing import Any
-
 import httpx
 import streamlit as st
 
-BACKEND_URL = os.getenv("BACKEND_URL", "http://127.0.0.1:8000").rstrip("/")
+API_BASE_URL = "http://127.0.0.1:8000"
 
 st.set_page_config(
-    page_title="Asistente de Ventas RAG - Carnicería y Distribuidora del Sureste",
+    page_title="Asistente de Ventas RAG — Carnicería",
     page_icon="🥩",
     layout="wide",
 )
 
 st.title("🥩 Asistente de Ventas RAG — Carnicería y Distribuidora del Sureste")
 st.caption(
-    "Consulta catálogo, precios, mayoreo, entregas, conservación y políticas con respuestas "
-    "respaldadas por documentos indexados y citas verificables."
+    "Consulta catálogo, precios, mayoreo, entregas, conservación y políticas con respuestas respaldadas por documentos indexados y citas verificables."
 )
-
-
-def fetch_health() -> dict[str, Any] | None:
-    try:
-        resp = httpx.get(f"{BACKEND_URL}/health", timeout=5.0)
-        resp.raise_for_status()
-        return resp.json()
-    except Exception:
-        return None
-
-
-def fetch_stats() -> dict[str, Any] | None:
-    try:
-        resp = httpx.get(f"{BACKEND_URL}/stats", timeout=5.0)
-        resp.raise_for_status()
-        return resp.json()
-    except Exception:
-        return None
-
 
 if "messages" not in st.session_state:
     st.session_state.messages = []
-
-if "last_sources" not in st.session_state:
-    st.session_state.last_sources = []
-
-if "last_chunks" not in st.session_state:
-    st.session_state.last_chunks = []
+if "last_citations" not in st.session_state:
+    st.session_state.last_citations = []
 
 with st.sidebar:
-    st.header("Estado del sistema")
-    health = fetch_health()
-    if health and health.get("status") == "ok":
-        st.success("API FastAPI conectada")
-        if not health.get("google_api_key_configured"):
-            st.warning("GOOGLE_API_KEY no detectada en el backend.")
-    else:
-        st.error(f"No se puede conectar a {BACKEND_URL}")
-
-    stats = fetch_stats()
-    if stats:
-        col_a, col_b = st.columns(2)
-        col_a.metric("Documentos", stats.get("documents_count", 0))
-        col_b.metric("Chunks", stats.get("total_chunks", 0))
-        if stats.get("documents"):
-            with st.expander("Archivos indexados"):
-                for doc_name in stats["documents"]:
-                    st.write(f"• {doc_name}")
+    st.subheader("Estado del sistema")
+    api_online = False
+    try:
+        res = httpx.get(f"{API_BASE_URL}/health", timeout=4.0)
+        if res.status_code == 200:
+            health = res.json()
+            api_online = True
+            st.success(f"API FastAPI conectada ({health.get('indexed_chunks', 0)} chunks)")
+            if not health.get("google_api_key_configured"):
+                st.warning("Falta configurar GOOGLE_API_KEY en .env")
+        else:
+            st.error(f"Error en API: {res.status_code}")
+    except Exception:
+        st.error(f"No se puede conectar a {API_BASE_URL}")
 
     st.divider()
-    st.header("Indexar documentos")
+    st.subheader("Indexar documentos")
+
     uploaded_files = st.file_uploader(
         "Subir archivos (.md, .txt, .pdf)",
         type=["md", "txt", "pdf"],
         accept_multiple_files=True,
     )
-    chunk_size = st.slider("Tamaño de chunk (palabras)", min_value=120, max_value=800, value=300, step=20)
+    chunk_size = st.slider("Tamaño de chunk (palabras)", min_value=150, max_value=600, value=300, step=50)
     overlap = st.slider("Solapamiento (palabras)", min_value=0, max_value=150, value=50, step=10)
-    reset_db = st.checkbox("Limpiar colección antes de indexar", value=False)
+    reset_index = st.checkbox("Limpiar colección antes de indexar", value=False)
 
-    if st.button("Ingestar / Actualizar base", type="primary", use_container_width=True):
+    if st.button("Ingestar / Actualizar base", type="primary", use_container_width=True, disabled=not api_online):
         with st.spinner("Procesando documentos y generando embeddings..."):
             try:
-                form_data = {
+                files_payload = []
+                if uploaded_files:
+                    for uf in uploaded_files:
+                        files_payload.append(
+                            ("files", (uf.name, uf.getvalue(), uf.type or "application/octet-stream"))
+                        )
+                data_payload = {
                     "chunk_size": str(chunk_size),
                     "overlap": str(overlap),
-                    "reset": str(reset_db).lower(),
+                    "reset": str(reset_index).lower(),
                 }
-                if uploaded_files:
-                    files_payload = [
-                        ("files", (f.name, f.getvalue(), f.type or "application/octet-stream"))
-                        for f in uploaded_files
-                    ]
-                    response = httpx.post(
-                        f"{BACKEND_URL}/ingest",
-                        data=form_data,
-                        files=files_payload,
-                        timeout=120.0,
+                resp = httpx.post(
+                    f"{API_BASE_URL}/ingest",
+                    files=files_payload if files_payload else None,
+                    data=data_payload,
+                    timeout=120.0,
+                )
+                if resp.status_code == 200:
+                    info = resp.json()
+                    st.success(
+                        f"Indexados {info.get('documents_indexed', 0)} documentos y {info.get('chunks_indexed', 0)} chunks."
                     )
                 else:
-                    response = httpx.post(
-                        f"{BACKEND_URL}/ingest",
-                        data=form_data,
-                        timeout=120.0,
-                    )
-
-                response.raise_for_status()
-                result = response.json()
-                st.success(
-                    f"Listo: {result.get('chunks_upserted', 0)} chunks indexados desde "
-                    f"{len(result.get('processed_files', []))} archivo(s)."
-                )
-                st.rerun()
-            except httpx.HTTPStatusError as exc:
-                st.error(f"Error del servidor ({exc.response.status_code}): {exc.response.text}")
+                    st.error(f"Error al ingestar ({resp.status_code}): {resp.text}")
             except Exception as exc:
-                st.error(f"Error al indexar: {exc}")
+                st.error(f"Fallo de conexión al ingestar: {exc}")
 
     st.divider()
-    top_k = st.slider("Fragmentos a recuperar (top_k)", min_value=1, max_value=8, value=4)
-    if st.button("Limpiar historial de chat", use_container_width=True):
-        st.session_state.messages = []
-        st.session_state.last_sources = []
-        st.session_state.last_chunks = []
-        st.rerun()
+    top_k = st.slider("Fragmentos a recuperar (top-k)", min_value=2, max_value=8, value=4)
 
-chat_col, evidence_col = st.columns([1.45, 1.0])
+col_chat, col_sources = st.columns([1.3, 1.0], gap="large")
 
-with chat_col:
+with col_chat:
     st.subheader("Chat de ventas y consultas")
 
     for msg in st.session_state.messages:
         with st.chat_message(msg["role"]):
             st.markdown(msg["content"])
 
-    user_prompt = st.chat_input(
-        "Pregunta por cortes, precios por kilo, mayoreo, envíos o conservación..."
-    )
+    question = st.chat_input("Pregunta por cortes, precios por kilo, mayoreo, envíos o conservación...")
+    if question:
+        if not question.strip():
+            st.warning("Escribe una pregunta válida.")
+        elif not api_online:
+            st.error("La API FastAPI está desconectada.")
+        else:
+            st.session_state.messages.append({"role": "user", "content": question})
+            with st.chat_message("user"):
+                st.markdown(question)
 
-    if user_prompt:
-        st.session_state.messages.append({"role": "user", "content": user_prompt})
-        with st.chat_message("user"):
-            st.markdown(user_prompt)
-
-        with st.chat_message("assistant"):
-            with st.spinner("Buscando información relevante y redactando respuesta..."):
-                try:
-                    resp = httpx.post(
-                        f"{BACKEND_URL}/ask",
-                        json={"question": user_prompt, "top_k": top_k},
-                        timeout=60.0,
-                    )
-                    resp.raise_for_status()
-                    data = resp.json()
-
-                    answer = data.get("answer", "")
-                    sources = data.get("sources", [])
-                    chunks = data.get("retrieved_chunks", [])
-
-                    st.markdown(answer)
-                    if sources:
-                        cited_names = ", ".join(
-                            sorted({f"`{s.get('source')}`" for s in sources})
+            with st.chat_message("assistant"):
+                with st.spinner("Consultando corpus y redactando respuesta..."):
+                    try:
+                        q_resp = httpx.post(
+                            f"{API_BASE_URL}/query",
+                            json={"question": question, "top_k": top_k},
+                            timeout=60.0,
                         )
-                        st.caption(f"Fuentes consultadas: {cited_names}")
+                        if q_resp.status_code == 200:
+                            data = q_resp.json()
+                            answer = data.get("answer", "")
+                            if data.get("abstained"):
+                                st.warning(answer)
+                            else:
+                                st.markdown(answer)
+                            st.session_state.messages.append({"role": "assistant", "content": answer})
+                            st.session_state.last_citations = data.get("citations", [])
+                        else:
+                            err_msg = f"Error en /query ({q_resp.status_code}): {q_resp.text}"
+                            st.error(err_msg)
+                            st.session_state.messages.append({"role": "assistant", "content": err_msg})
+                    except Exception as exc:
+                        err_msg = f"Error de conexión con la API: {exc}"
+                        st.error(err_msg)
+                        st.session_state.messages.append({"role": "assistant", "content": err_msg})
 
-                    st.session_state.messages.append({"role": "assistant", "content": answer})
-                    st.session_state.last_sources = sources
-                    st.session_state.last_chunks = chunks
-                    st.rerun()
-                except httpx.HTTPStatusError as exc:
-                    err_msg = f"Error al consultar la API ({exc.response.status_code}): {exc.response.text}"
-                    st.error(err_msg)
-                    st.session_state.messages.append({"role": "assistant", "content": err_msg})
-                except Exception as exc:
-                    err_msg = f"No se pudo completar la consulta: {exc}"
-                    st.error(err_msg)
-                    st.session_state.messages.append({"role": "assistant", "content": err_msg})
-
-with evidence_col:
+with col_sources:
     st.subheader("Fuentes y fragmentos recuperados")
-
-    if not st.session_state.last_chunks:
+    citations = st.session_state.last_citations
+    if not citations:
         st.info("Haz una pregunta en el chat para ver los fragmentos recuperados y su similitud.")
     else:
-        for idx, item in enumerate(st.session_state.last_chunks, start=1):
-            src = item.get("source", "desconocido")
-            c_idx = item.get("chunk_index", 0)
-            sim = item.get("similarity", 0.0)
-            text = item.get("text", "")
-
-            with st.expander(f"#{idx} — {src} (chunk {c_idx} | sim: {sim})", expanded=(idx == 1)):
-                st.write(text)
+        for item in citations:
+            with st.expander(
+                f"[{item['id']}] {item['source']} — Chunk #{item['chunk_index']} (Score: {item['score']})",
+                expanded=True,
+            ):
+                st.write(item["text"])

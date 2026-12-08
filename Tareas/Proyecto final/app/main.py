@@ -20,7 +20,7 @@ ALLOWED_EXTENSIONS = {".md", ".txt", ".pdf"}
 
 app = FastAPI(
     title="API Sistema RAG - Carnicería y Distribuidora del Sureste",
-    version="0.2.0",
+    version="1.0.0",
 )
 
 app.add_middleware(
@@ -35,32 +35,40 @@ app.add_middleware(
 )
 
 
-class AskRequest(BaseModel):
+class QueryRequest(BaseModel):
     question: str = Field(..., min_length=1, description="Pregunta del cliente o usuario")
     top_k: int = Field(default=4, ge=1, le=12, description="Cantidad de chunks a recuperar")
 
 
-class SourceCitation(BaseModel):
+class CitationItem(BaseModel):
+    id: int
     source: str
     chunk_index: int
+    text: str
+    score: float
     similarity: float
     excerpt: str
 
 
-class AskResponse(BaseModel):
+class QueryResponse(BaseModel):
     answer: str
-    model: str
+    citations: list[CitationItem]
+    abstained: bool
     grounded: bool
-    sources: list[SourceCitation]
+    model: str
+    sources: list[CitationItem]
     retrieved_chunks: list[dict[str, Any]]
 
 
 @app.get("/health")
 def health_check() -> dict[str, Any]:
     api_key_configured = bool(os.getenv("GOOGLE_API_KEY", "").strip())
+    store_info = get_store_stats()
     return {
         "status": "ok",
         "google_api_key_configured": api_key_configured,
+        "chroma_connected": True,
+        "indexed_chunks": store_info["total_chunks"],
     }
 
 
@@ -68,16 +76,17 @@ def health_check() -> dict[str, Any]:
 def stats() -> dict[str, Any]:
     return get_store_stats()
 
+
 @app.post("/ingest")
-async def ingest_documents(
-    files: list[UploadFile | str] | None = File(default=None),
+def ingest_documents(
+    files: list[UploadFile] | None = File(default=None),
     chunk_size: int = Form(default=300),
     overlap: int = Form(default=50),
     reset: bool = Form(default=False),
 ) -> dict[str, Any]:
     """
-    Indexa archivos subidos (.md, .txt, .pdf) o, si no se envían archivos,
-    procesa los documentos encontrados en ./data.
+    Indexa archivos subidos (.md, .txt, .pdf) o, si no se adjuntan archivos,
+    indexa todos los documentos válidos en ./data.
     """
     if reset:
         reset_collection()
@@ -85,11 +94,7 @@ async def ingest_documents(
     all_chunks: list[dict[str, Any]] = []
     processed_files: list[str] = []
 
-    valid_uploads: list[UploadFile] = []
-    if files:
-        for item in files:
-            if isinstance(item, UploadFile) and item.filename:
-                valid_uploads.append(item)
+    valid_uploads = [f for f in (files or []) if getattr(f, "filename", None)]
 
     try:
         if valid_uploads:
@@ -105,7 +110,7 @@ async def ingest_documents(
                         )
 
                     temp_file = tmp_path / filename
-                    content = await upload.read()
+                    content = upload.file.read()
                     temp_file.write_bytes(content)
 
                     file_chunks = process_file(
@@ -157,7 +162,9 @@ async def ingest_documents(
 
         return {
             "status": "ok",
+            "documents_indexed": len(processed_files),
             "processed_files": processed_files,
+            "chunks_indexed": upserted_count,
             "chunks_processed": len(all_chunks),
             "chunks_upserted": upserted_count,
             "store_stats": current_stats,
@@ -169,45 +176,54 @@ async def ingest_documents(
         raise HTTPException(status_code=500, detail=f"Error al indexar documentos: {exc}") from exc
 
 
-@app.post("/ask", response_model=AskResponse)
-def ask_question(payload: AskRequest) -> AskResponse:
-    """Recupera fragmentos relevantes desde ChromaDB y genera una respuesta fundamentada."""
+def _execute_rag_query(payload: QueryRequest) -> QueryResponse:
+    query_vector = embed_text(payload.question)
+    matches = query_similar_chunks(query_embedding=query_vector, top_k=payload.top_k)
+    gen_result = generate_grounded_answer(
+        question=payload.question,
+        matches=matches,
+    )
+
+    citations: list[CitationItem] = []
+    for idx, m in enumerate(matches, start=1):
+        raw_text = str(m.get("text", "")).strip()
+        excerpt = raw_text[:240] + ("..." if len(raw_text) > 240 else "")
+        score_val = float(m.get("similarity", 0.0))
+        citations.append(
+            CitationItem(
+                id=idx,
+                source=str(m.get("source", "desconocido")),
+                chunk_index=int(m.get("chunk_index", idx - 1)),
+                text=raw_text,
+                score=score_val,
+                similarity=score_val,
+                excerpt=excerpt,
+            )
+        )
+
+    return QueryResponse(
+        answer=gen_result["answer"],
+        citations=citations,
+        abstained=gen_result["abstained"],
+        grounded=gen_result["grounded"],
+        model=gen_result["model"],
+        sources=citations,
+        retrieved_chunks=matches,
+    )
+
+
+@app.post("/query", response_model=QueryResponse)
+def query_rag(payload: QueryRequest) -> QueryResponse:
+    """Endpoint principal RAG: recupera top-k chunks y responde con citas o se abstiene."""
     try:
-        query_vector = embed_text(payload.question)
-        matches = query_similar_chunks(query_embedding=query_vector, top_k=payload.top_k)
-        gen_result = generate_grounded_answer(
-            question=payload.question,
-            matches=matches,
-        )
-
-        sources: list[SourceCitation] = []
-        seen_keys: set[tuple[str, int]] = set()
-        for m in matches:
-            src = str(m.get("source", "desconocido"))
-            c_idx = int(m.get("chunk_index", 0))
-            key = (src, c_idx)
-            if key not in seen_keys:
-                seen_keys.add(key)
-                raw_text = str(m.get("text", "")).strip()
-                excerpt = raw_text[:240] + ("..." if len(raw_text) > 240 else "")
-                sources.append(
-                    SourceCitation(
-                        source=src,
-                        chunk_index=c_idx,
-                        similarity=float(m.get("similarity", 0.0)),
-                        excerpt=excerpt,
-                    )
-                )
-
-        return AskResponse(
-            answer=gen_result["answer"],
-            model=gen_result["model"],
-            grounded=gen_result["grounded"],
-            sources=sources,
-            retrieved_chunks=matches,
-        )
-
+        return _execute_rag_query(payload)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Error al procesar la pregunta: {exc}") from exc
+        raise HTTPException(status_code=500, detail=f"Error al procesar la consulta: {exc}") from exc
+
+
+@app.post("/ask", response_model=QueryResponse)
+def ask_question(payload: QueryRequest) -> QueryResponse:
+    """Alias compatible con /query."""
+    return query_rag(payload)
